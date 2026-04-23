@@ -9,11 +9,14 @@ class DPPOBasePolicyWrapper:
 	def __init__(self, base_policy):
 		self.base_policy = base_policy
 		
-	def __call__(self, obs, initial_noise, return_numpy=True):
+	def __call__(self, obs, initial_noise, return_numpy=True, images=None):
 		cond = {
 			"state": obs,
 			"noise_action": initial_noise,
 		}
+		if images is not None:
+			# images: (B, C, H, W) uint8 → (B, 1, C, H, W) float
+			cond["rgb"] = images.unsqueeze(1).float()
 		with torch.no_grad():
 			samples = self.base_policy(cond=cond, deterministic=True)
 		diffused_actions = (samples.trajectories.detach())

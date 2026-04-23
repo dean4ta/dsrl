@@ -10,12 +10,18 @@ from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnvWrapper
 import json
 
-from dppo.env.gym_utils.wrapper import wrapper_dict
-import robomimic.utils.env_utils as EnvUtils
-import robomimic.utils.obs_utils as ObsUtils
+try:
+	from dppo.env.gym_utils.wrapper import wrapper_dict
+	import robomimic.utils.env_utils as EnvUtils
+	import robomimic.utils.obs_utils as ObsUtils
+	_HAS_ROBOMIMIC = True
+except ImportError:
+	_HAS_ROBOMIMIC = False
 
 
 def make_robomimic_env(render=False, env='square', normalization_path=None, low_dim_keys=None, dppo_path=None):
+	if not _HAS_ROBOMIMIC:
+		raise ImportError("robomimic is required for make_robomimic_env")
 	wrappers = OmegaConf.create({
 		'robomimic_lowdim': {
 			'normalization_path': normalization_path,
@@ -228,4 +234,64 @@ class DiffusionPolicyEnvWrapper(VecEnvWrapper):
 		self.obs = torch.tensor(obs, device=self.device, dtype=torch.float32)
 		obs_out = self.obs
 		return obs_out.detach().cpu().numpy()
-	
+
+
+class VisionDiffusionPolicyEnvWrapper(VecEnvWrapper):
+	"""Like DiffusionPolicyEnvWrapper but passes images to the base DP.
+
+	The underlying env must expose ``get_images()`` on each sub-env,
+	returning (C, H, W) uint8 arrays.  For DummyVecEnv with a single
+	FrankaBlockPickupEnv this is straightforward.
+	"""
+
+	def __init__(self, env, cfg, base_policy):
+		super().__init__(env)
+		self.action_horizon = cfg.act_steps
+		self.action_dim = cfg.action_dim
+		self.action_space = spaces.Box(
+			low=-cfg.train.action_magnitude * np.ones(self.action_dim * self.action_horizon),
+			high=cfg.train.action_magnitude * np.ones(self.action_dim * self.action_horizon),
+			dtype=np.float32,
+		)
+		self.obs_dim = cfg.obs_dim
+		self.observation_space = spaces.Box(
+			low=-np.ones(self.obs_dim),
+			high=np.ones(self.obs_dim),
+			dtype=np.float32,
+		)
+		self.env = env
+		self.device = cfg.model.device if hasattr(cfg.model, "device") else cfg.device
+		self.base_policy = base_policy
+		self.obs = None
+
+	def _get_images(self):
+		"""Collect images from all sub-envs → (n_envs, C, H, W) uint8 tensor."""
+		imgs = []
+		for i in range(self.num_envs):
+			sub = self.venv.envs[i]
+			# Unwrap gymnasium wrappers to reach the real env
+			inner = sub
+			while hasattr(inner, "env"):
+				inner = inner.env
+			img = inner.get_images()  # (C, H, W) uint8
+			imgs.append(img)
+		return torch.tensor(np.stack(imgs), device=self.device, dtype=torch.uint8)
+
+	def step_async(self, actions):
+		actions = torch.tensor(actions, device=self.device, dtype=torch.float32)
+		actions = actions.view(-1, self.action_horizon, self.action_dim)
+
+		images = self._get_images()  # (n_envs, C, H, W) uint8
+		diffused_actions = self.base_policy(self.obs, actions, images=images)
+		self.venv.step_async(diffused_actions)
+
+	def step_wait(self):
+		obs, rewards, dones, infos = self.venv.step_wait()
+		self.obs = torch.tensor(obs, device=self.device, dtype=torch.float32)
+		return self.obs.detach().cpu().numpy(), rewards, dones, infos
+
+	def reset(self):
+		obs = self.venv.reset()
+		self.obs = torch.tensor(obs, device=self.device, dtype=torch.float32)
+		return self.obs.detach().cpu().numpy()
+
